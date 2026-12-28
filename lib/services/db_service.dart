@@ -169,6 +169,28 @@ class DbService {
         .toList(growable: false);
   }
 
+  /// Fetches candidate words for fuzzy spell-checking that share the same
+  /// first letter (or first two letters if length > 3) and length within ±2.
+  Future<List<String>> getSpellCandidates(String word) async {
+    final key = word.trim().toLowerCase();
+    if (key.isEmpty) return const [];
+    final db = await _openDb();
+
+    final prefixLen = key.length > 3 ? 2 : 1;
+    final prefix = key.substring(0, prefixLen);
+    final minLen = (key.length - 2).clamp(1, key.length);
+    final maxLen = key.length + 2;
+
+    final rows = await db.rawQuery(
+      'SELECT word FROM words '
+      'WHERE word LIKE ? AND LENGTH(word) BETWEEN ? AND ? '
+      'ORDER BY zipf_freq DESC',
+      ['$prefix%', minLen, maxLen],
+    );
+
+    return rows.map((r) => r['word'] as String).toList(growable: false);
+  }
+
   Future<void> close() async {
     await _db?.close();
     _db = null;

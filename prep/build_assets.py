@@ -38,7 +38,7 @@ POS_MAP = {
     "r": "adv",
 }
 
-LABELS = ["DEFINE", "SIMPLIFY", "EXAMPLE", "SYNONYMS", "CLEAR"]
+LABELS = ["DEFINE", "SIMPLIFY", "EXAMPLE", "SYNONYMS", "DETAIL", "CLEAR"]
 
 CUSTOM_SLANG_SEED = [
     (
@@ -369,6 +369,32 @@ def build_training_data() -> list[tuple[str, str]]:
         ("whats another word", "SYNONYMS"),
         ("other words", "SYNONYMS"),
         ("closest words", "SYNONYMS"),
+        # DETAIL
+        ("detail", "DETAIL"),
+        ("details", "DETAIL"),
+        ("detailed", "DETAIL"),
+        ("explain detaily", "DETAIL"),
+        ("explain in detail", "DETAIL"),
+        ("tell me more", "DETAIL"),
+        ("give a detailed explanation", "DETAIL"),
+        ("detailed explanation", "DETAIL"),
+        ("more info", "DETAIL"),
+        ("more information", "DETAIL"),
+        ("break it down further", "DETAIL"),
+        ("explain further", "DETAIL"),
+        ("go deeper", "DETAIL"),
+        ("deep dive", "DETAIL"),
+        ("full meaning", "DETAIL"),
+        ("full explanation", "DETAIL"),
+        ("elaborate", "DETAIL"),
+        ("elaborate please", "DETAIL"),
+        ("explain more", "DETAIL"),
+        ("give me more details", "DETAIL"),
+        ("in more detail", "DETAIL"),
+        ("tell me everything about it", "DETAIL"),
+        ("longer explanation", "DETAIL"),
+        ("expand on that", "DETAIL"),
+        ("give full details", "DETAIL"),
         # CLEAR
         ("clear", "CLEAR"),
         ("reset", "CLEAR"),
@@ -500,8 +526,11 @@ def train_and_export_mlp(mlp_path: Path) -> None:
 
 
 def main() -> None:
+    import sys
+
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-    build_dictionary_db(DB_PATH)
+    if "--mlp-only" not in sys.argv:
+        build_dictionary_db(DB_PATH)
     train_and_export_mlp(MLP_PATH)
 
 

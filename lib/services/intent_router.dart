@@ -8,6 +8,7 @@ enum Intent {
   simplify,
   example,
   synonyms,
+  detail,
   clear;
 
   static Intent fromLabel(String label) {
@@ -18,6 +19,8 @@ enum Intent {
         return Intent.example;
       case 'SYNONYMS':
         return Intent.synonyms;
+      case 'DETAIL':
+        return Intent.detail;
       case 'CLEAR':
         return Intent.clear;
       case 'DEFINE':
@@ -29,7 +32,7 @@ enum Intent {
 
 /// Pure-Dart 2-layer MLP intent classifier loaded from `assets/intent_mlp.json`.
 ///
-/// Architecture: bag-of-words input -> 16-neuron ReLU hidden layer -> 5-class Softmax.
+/// Architecture: bag-of-words input -> 16-neuron ReLU hidden layer -> 6-class Softmax.
 class IntentRouter {
   IntentRouter._({
     required Map<String, int> vocabIndex,
@@ -89,6 +92,20 @@ class IntentRouter {
     );
   }
 
+  /// Explicit commands allowed to trigger `Intent.clear`.
+  static const Set<String> _explicitClearCommands = {
+    'clear',
+    'reset',
+    'forget',
+    'wipe',
+    'cls',
+    'clear chat',
+    'reset chat',
+    'start over',
+  };
+
+  static const double _minConfidence = 0.60;
+
   /// Predicts the user's conversational intent in <1ms.
   Intent predict(String rawInput) {
     final trimmed = rawInput.trim();
@@ -102,6 +119,12 @@ class IntentRouter {
     final tokens = tokenize(trimmed);
     if (tokens.isEmpty) return Intent.define;
 
+    // Strictly guard CLEAR so arbitrary or OOV inputs can never wipe the chat.
+    final normalized = tokens.join(' ');
+    if (_explicitClearCommands.contains(normalized)) {
+      return Intent.clear;
+    }
+
     // Quick exact single-word shortcut for known control commands vs lookups.
     if (tokens.length == 1) {
       final only = tokens.first;
@@ -114,26 +137,38 @@ class IntentRouter {
         'synonym',
         'synonyms',
         'alternatives',
-        'clear',
-        'reset',
-        'forget',
-        'wipe',
-        'cls',
-        'erase',
+        'detail',
+        'details',
+        'detailed',
+        'elaborate',
       };
       if (!commandWords.contains(only)) {
         return Intent.define;
       }
     }
 
+    // If zero tokens appear in the vocabulary (all-zero BoW), default to DEFINE.
+    final hasKnownToken = tokens.any(_vocabIndex.containsKey);
+    if (!hasKnownToken) {
+      return Intent.define;
+    }
+
     final probs = forward(tokens);
-    var bestIdx = 0;
-    var bestProb = probs[0];
-    for (var i = 1; i < probs.length; i++) {
+
+    // Pick the highest-confidence non-CLEAR intent only.
+    var bestIdx = -1;
+    var bestProb = -1.0;
+    for (var i = 0; i < probs.length; i++) {
+      final candidate = Intent.fromLabel(_labels[i]);
+      if (candidate == Intent.clear) continue;
       if (probs[i] > bestProb) {
         bestProb = probs[i];
         bestIdx = i;
       }
+    }
+
+    if (bestIdx == -1 || bestProb < _minConfidence) {
+      return Intent.define;
     }
 
     return Intent.fromLabel(_labels[bestIdx]);

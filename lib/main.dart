@@ -1,13 +1,22 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart' hide Intent;
+import 'package:flutter/services.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'services/db_service.dart';
 import 'services/explainer.dart';
 import 'services/intent_router.dart';
 import 'services/online_service.dart';
 import 'services/phrase_extractor.dart';
+import 'widgets/streaming_text.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  if (Platform.isLinux || Platform.isWindows || Platform.isMacOS) {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  }
   runApp(const LookupNetApp());
 }
 
@@ -42,12 +51,18 @@ class LookupNetApp extends StatelessWidget {
 
 class ChatMessage {
   const ChatMessage({
+    required this.id,
     required this.text,
     required this.isUser,
+    this.suggestions = const [],
+    this.shouldAnimate = false,
   });
 
+  final int id;
   final String text;
   final bool isUser;
+  final List<String> suggestions;
+  final bool shouldAnimate;
 }
 
 class LookupScreen extends StatefulWidget {
@@ -70,11 +85,31 @@ class _LookupScreenState extends State<LookupScreen> {
   // In-memory session state ONLY — vanishes when the app closes.
   String? currentWord;
   WordEntry? _currentEntry;
+  List<SlangEntry> _slangEntries = const [];
+  int _slangIndex = 0;
   bool onlineFallbackEnabled = true;
+  double _technicality = 0.3;
   final List<ChatMessage> messages = [];
 
   bool _initializing = true;
   bool _isBusy = false;
+  int _nextMessageId = 0;
+  int? _revealedMessageId;
+
+  ChatMessage _makeMessage({
+    required String text,
+    required bool isUser,
+    List<String> suggestions = const [],
+    bool shouldAnimate = false,
+  }) {
+    return ChatMessage(
+      id: _nextMessageId++,
+      text: text,
+      isUser: isUser,
+      suggestions: suggestions,
+      shouldAnimate: shouldAnimate,
+    );
+  }
 
   @override
   void initState() {
@@ -91,7 +126,7 @@ class _LookupScreenState extends State<LookupScreen> {
     } catch (e) {
       if (mounted) {
         messages.add(
-          ChatMessage(
+          _makeMessage(
             text: 'Startup error: $e',
             isUser: false,
           ),
@@ -126,10 +161,14 @@ class _LookupScreenState extends State<LookupScreen> {
   }
 
   void _clearSession() {
+    HapticFeedback.lightImpact();
     setState(() {
       messages.clear();
       currentWord = null;
       _currentEntry = null;
+      _slangEntries = const [];
+      _slangIndex = 0;
+      _revealedMessageId = null;
     });
     _focusNode.requestFocus();
   }
@@ -138,6 +177,7 @@ class _LookupScreenState extends State<LookupScreen> {
     final raw = (presetText ?? _controller.text).trim();
     if (raw.isEmpty || _isBusy || _initializing) return;
 
+    HapticFeedback.lightImpact();
     if (presetText == null) {
       _controller.clear();
     }
@@ -151,29 +191,48 @@ class _LookupScreenState extends State<LookupScreen> {
     }
 
     setState(() {
-      messages.add(ChatMessage(text: raw, isUser: true));
+      messages.add(_makeMessage(text: raw, isUser: true));
       _isBusy = true;
     });
     _scrollToBottom();
 
     String reply;
+    var suggestions = const <String>[];
     try {
       switch (intent) {
         case Intent.define:
-          final extracted = await PhraseExtractor.extract(raw, _db);
-          currentWord = extracted.isNotEmpty ? extracted : raw.toLowerCase();
+          final extracted = await PhraseExtractor.extractWithMeta(raw, _db);
+          currentWord =
+              extracted.text.isNotEmpty ? extracted.text : raw.toLowerCase();
+          _slangEntries = const [];
+          _slangIndex = 0;
           final res = await _explainer.define(
             currentWord!,
             allowOnline: onlineFallbackEnabled,
+            isSlang: extracted.isSlang,
+            technicality: _technicality,
           );
           _currentEntry = res.entry;
+          if (res.slangEntries.isNotEmpty) {
+            _slangEntries = res.slangEntries;
+            _slangIndex = 0;
+          }
           reply = res.text;
+          suggestions = res.suggestions;
         case Intent.simplify:
           reply = await _explainer.simplify(_currentEntry);
         case Intent.example:
           reply = _explainer.example(_currentEntry);
         case Intent.synonyms:
-          reply = await _explainer.synonyms(_currentEntry);
+          reply = await _explainer.synonyms(
+            _currentEntry,
+            technicality: _technicality,
+          );
+        case Intent.detail:
+          reply = await _explainer.explainDetail(
+            _currentEntry,
+            technicality: _technicality,
+          );
         case Intent.clear:
           reply = '';
       }
@@ -185,7 +244,14 @@ class _LookupScreenState extends State<LookupScreen> {
     setState(() {
       _isBusy = false;
       if (reply.isNotEmpty) {
-        messages.add(ChatMessage(text: reply, isUser: false));
+        messages.add(
+          _makeMessage(
+            text: reply,
+            isUser: false,
+            suggestions: suggestions,
+            shouldAnimate: true,
+          ),
+        );
       }
     });
     _scrollToBottom();
@@ -195,8 +261,9 @@ class _LookupScreenState extends State<LookupScreen> {
     final target = currentWord;
     if (target == null || target.isEmpty || _isBusy) return;
 
+    HapticFeedback.lightImpact();
     setState(() {
-      messages.add(ChatMessage(text: 'Ask online: "$target"', isUser: true));
+      messages.add(_makeMessage(text: 'Ask online: "$target"', isUser: true));
       _isBusy = true;
     });
     _scrollToBottom();
@@ -205,6 +272,45 @@ class _LookupScreenState extends State<LookupScreen> {
       target,
       allowOnline: true,
       forceOnline: true,
+      technicality: _technicality,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _isBusy = false;
+      if (res.entry != null) {
+        _currentEntry = res.entry;
+        _slangEntries = const [];
+        _slangIndex = 0;
+      }
+      messages.add(
+        _makeMessage(
+          text: res.text,
+          isUser: false,
+          suggestions: res.suggestions,
+          shouldAnimate: true,
+        ),
+      );
+    });
+    _scrollToBottom();
+  }
+
+  Future<void> _handleAskSlang() async {
+    final target = currentWord;
+    if (target == null || target.isEmpty || _isBusy) return;
+
+    HapticFeedback.lightImpact();
+    setState(() {
+      messages.add(_makeMessage(text: 'Slang: "$target"', isUser: true));
+      _isBusy = true;
+    });
+    _scrollToBottom();
+
+    final res = await _explainer.define(
+      target,
+      allowOnline: onlineFallbackEnabled,
+      isSlang: true,
+      technicality: _technicality,
     );
 
     if (!mounted) return;
@@ -213,9 +319,149 @@ class _LookupScreenState extends State<LookupScreen> {
       if (res.entry != null) {
         _currentEntry = res.entry;
       }
-      messages.add(ChatMessage(text: res.text, isUser: false));
+      _slangEntries = res.slangEntries;
+      _slangIndex = 0;
+      messages.add(
+        _makeMessage(
+          text: res.text,
+          isUser: false,
+          suggestions: res.suggestions,
+          shouldAnimate: true,
+        ),
+      );
     });
     _scrollToBottom();
+  }
+
+  void _handleNextSlangMeaning() {
+    if (_slangEntries.length <= 1 || _isBusy) return;
+    HapticFeedback.lightImpact();
+
+    final nextIndex = (_slangIndex + 1) % _slangEntries.length;
+    final nextWordEntry = _slangEntries[nextIndex].toWordEntry();
+    final reply = _explainer.formatSlangEntry(
+      nextWordEntry,
+      index: nextIndex,
+      total: _slangEntries.length,
+      technicality: _technicality,
+    );
+
+    setState(() {
+      _slangIndex = nextIndex;
+      _currentEntry = nextWordEntry;
+      messages.add(
+        _makeMessage(
+          text: reply,
+          isUser: false,
+          shouldAnimate: true,
+        ),
+      );
+    });
+    _scrollToBottom();
+  }
+
+  String _technicalityLabel(double value) {
+    if (value < 0.34) return 'Simple';
+    if (value > 0.66) return 'Technical';
+    return 'Balanced';
+  }
+
+  void _showSettingsSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF141922),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            final label = _technicalityLabel(_technicality);
+            final description = _technicality < 0.34
+                ? 'Everyday words only, short and conversational.'
+                : _technicality > 0.66
+                    ? 'Exact POS, both definitions, zipf frequency, rarer synonyms.'
+                    : 'Clear everyday phrasing with a simple category anchor.';
+
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(20, 18, 20, 26),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Technicality',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        '$label (${_technicality.toStringAsFixed(2)})',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: Theme.of(context).colorScheme.primary,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Slider(
+                    value: _technicality,
+                    min: 0.0,
+                    max: 1.0,
+                    divisions: 10,
+                    label: label,
+                    onChanged: (value) {
+                      setModalState(() => _technicality = value);
+                      setState(() => _technicality = value);
+                    },
+                  ),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'Simple',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.white.withValues(alpha: 0.5),
+                        ),
+                      ),
+                      Text(
+                        'Balanced',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.white.withValues(alpha: 0.5),
+                        ),
+                      ),
+                      Text(
+                        'Technical',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Colors.white.withValues(alpha: 0.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    description,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: Colors.white.withValues(alpha: 0.65),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   @override
@@ -229,6 +475,11 @@ class _LookupScreenState extends State<LookupScreen> {
           style: TextStyle(fontWeight: FontWeight.w600, letterSpacing: 0.2),
         ),
         actions: [
+          IconButton(
+            tooltip: 'Technicality settings',
+            onPressed: _showSettingsSheet,
+            icon: const Icon(Icons.tune_rounded),
+          ),
           IconButton(
             tooltip: onlineFallbackEnabled
                 ? 'Online fallback ON'
@@ -272,17 +523,52 @@ class _LookupScreenState extends State<LookupScreen> {
                               return _buildTypingBubble();
                             }
                             final msg = messages[index];
-                            final showChips = !msg.isUser &&
-                                index == lastBotIndex &&
-                                !_isBusy &&
+                            final isNewestBot =
+                                !msg.isUser && index == lastBotIndex;
+                            final shouldStream = isNewestBot &&
+                                msg.shouldAnimate &&
+                                _revealedMessageId != msg.id;
+                            final isRevealed = !isNewestBot ||
+                                !msg.shouldAnimate ||
+                                _revealedMessageId == msg.id;
+                            final hasResolvedEntry = _currentEntry != null;
+                            final showAskOnlineOnly = !hasResolvedEntry &&
+                                !onlineFallbackEnabled &&
                                 currentWord != null;
+                            final showChips = isNewestBot &&
+                                !_isBusy &&
+                                msg.suggestions.isEmpty &&
+                                (hasResolvedEntry || showAskOnlineOnly);
                             return Column(
                               crossAxisAlignment: msg.isUser
                                   ? CrossAxisAlignment.end
                                   : CrossAxisAlignment.start,
                               children: [
-                                _buildMessageBubble(context, msg),
-                                if (showChips) _buildQuickReplies(context),
+                                _buildMessageBubble(
+                                  context,
+                                  msg,
+                                  shouldStream: shouldStream,
+                                  onStreamComplete: () {
+                                    if (!mounted) return;
+                                    if (_revealedMessageId != msg.id) {
+                                      setState(() => _revealedMessageId = msg.id);
+                                    }
+                                    _scrollToBottom();
+                                  },
+                                ),
+                                if (msg.suggestions.isNotEmpty)
+                                  _revealChipRow(
+                                    visible: isRevealed,
+                                    child: _buildSuggestionChips(
+                                      context,
+                                      msg.suggestions,
+                                    ),
+                                  ),
+                                if (showChips)
+                                  _revealChipRow(
+                                    visible: isRevealed,
+                                    child: _buildQuickReplies(context),
+                                  ),
                               ],
                             );
                           },
@@ -325,51 +611,161 @@ class _LookupScreenState extends State<LookupScreen> {
     );
   }
 
-  Widget _buildMessageBubble(BuildContext context, ChatMessage msg) {
-    final scheme = Theme.of(context).colorScheme;
-    final bg = msg.isUser ? scheme.primaryContainer : const Color(0xFF1A212D);
-    final fg = msg.isUser ? scheme.onPrimaryContainer : const Color(0xFFE6EDF3);
-
-    return Align(
-      alignment: msg.isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 5),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.of(context).size.width * 0.84,
-        ),
-        decoration: BoxDecoration(
-          color: bg,
-          borderRadius: BorderRadius.only(
-            topLeft: const Radius.circular(16),
-            topRight: const Radius.circular(16),
-            bottomLeft: Radius.circular(msg.isUser ? 16 : 4),
-            bottomRight: Radius.circular(msg.isUser ? 4 : 16),
-          ),
-        ),
-        child: SelectableText(
-          msg.text,
-          style: TextStyle(color: fg, fontSize: 14.5, height: 1.42),
+  Widget _revealChipRow({
+    required bool visible,
+    required Widget child,
+  }) {
+    return AnimatedOpacity(
+      opacity: visible ? 1.0 : 0.0,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      child: AnimatedScale(
+        scale: visible ? 1.0 : 0.94,
+        alignment: Alignment.centerLeft,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+        child: IgnorePointer(
+          ignoring: !visible,
+          child: child,
         ),
       ),
     );
   }
 
+  Widget _buildAnimatedEntrance({
+    required Key key,
+    required Widget child,
+  }) {
+    return TweenAnimationBuilder<double>(
+      key: key,
+      tween: Tween(begin: 0.0, end: 1.0),
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      builder: (context, value, child) {
+        return Opacity(
+          opacity: value,
+          child: Transform.translate(
+            offset: Offset(0, 12.0 * (1.0 - value)),
+            child: child,
+          ),
+        );
+      },
+      child: child,
+    );
+  }
+
+  void _copyToClipboard(String text) {
+    Clipboard.setData(ClipboardData(text: text));
+    HapticFeedback.lightImpact();
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Copied'),
+          duration: Duration(milliseconds: 1100),
+          behavior: SnackBarBehavior.floating,
+          width: 110,
+        ),
+      );
+  }
+
+  Widget _buildMessageBubble(
+    BuildContext context,
+    ChatMessage msg, {
+    required bool shouldStream,
+    required VoidCallback onStreamComplete,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final bg = msg.isUser ? scheme.primaryContainer : const Color(0xFF1A212D);
+    final fg = msg.isUser ? scheme.onPrimaryContainer : const Color(0xFFE6EDF3);
+    final textStyle = TextStyle(color: fg, fontSize: 14.5, height: 1.42);
+
+    final bubble = Align(
+      alignment: msg.isUser ? Alignment.centerRight : Alignment.centerLeft,
+      child: GestureDetector(
+        onLongPress: msg.isUser ? null : () => _copyToClipboard(msg.text),
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          constraints: BoxConstraints(
+            maxWidth: MediaQuery.of(context).size.width * 0.84,
+          ),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.only(
+              topLeft: const Radius.circular(16),
+              topRight: const Radius.circular(16),
+              bottomLeft: Radius.circular(msg.isUser ? 16 : 4),
+              bottomRight: Radius.circular(msg.isUser ? 4 : 16),
+            ),
+          ),
+          child: shouldStream
+              ? StreamingText(
+                  text: msg.text,
+                  style: textStyle,
+                  animate: true,
+                  onComplete: onStreamComplete,
+                )
+              : SelectableText(
+                  msg.text,
+                  style: textStyle,
+                ),
+        ),
+      ),
+    );
+
+    return _buildAnimatedEntrance(
+      key: ValueKey('msg_${msg.id}'),
+      child: bubble,
+    );
+  }
+
   Widget _buildTypingBubble() {
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.symmetric(vertical: 5),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        decoration: BoxDecoration(
-          color: const Color(0xFF1A212D),
-          borderRadius: BorderRadius.circular(16),
+    return _buildAnimatedEntrance(
+      key: const ValueKey('typing_bubble'),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 5),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1A212D),
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: const ThreeDotPulse(),
         ),
-        child: const SizedBox(
-          width: 18,
-          height: 18,
-          child: CircularProgressIndicator(strokeWidth: 2),
-        ),
+      ),
+    );
+  }
+
+  Widget _buildSuggestionChips(
+    BuildContext context,
+    List<String> suggestions,
+  ) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2, bottom: 8),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        children: suggestions.map((word) {
+          return ActionChip(
+            label: Text(
+              word,
+              style: TextStyle(fontSize: 12.5, color: scheme.onPrimaryContainer),
+            ),
+            backgroundColor: scheme.primaryContainer.withValues(alpha: 0.7),
+            side: BorderSide(color: scheme.primary.withValues(alpha: 0.35)),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            visualDensity: VisualDensity.compact,
+            onPressed: _isBusy
+                ? null
+                : () {
+                    HapticFeedback.lightImpact();
+                    _handleSend(word);
+                  },
+          );
+        }).toList(),
       ),
     );
   }
@@ -391,17 +787,29 @@ class _LookupScreenState extends State<LookupScreen> {
       );
     }
 
+    final hasResolvedEntry = _currentEntry != null;
+    final canCycleSlang =
+        _slangEntries.length > 1 && _currentEntry?.source == 'slang_online';
+    final chips = hasResolvedEntry
+        ? <Widget>[
+            if (canCycleSlang) chip('Next Meaning', _handleNextSlangMeaning),
+            chip('Simplify', () => _handleSend('Simplify')),
+            chip('Detail', () => _handleSend('Detail')),
+            chip('Example', () => _handleSend('Example')),
+            chip('Synonyms', () => _handleSend('Synonyms')),
+            chip('Slang', _handleAskSlang),
+            chip('Ask Online', _handleAskOnline),
+          ]
+        : <Widget>[
+            chip('Ask Online', _handleAskOnline),
+          ];
+
     return Padding(
       padding: const EdgeInsets.only(top: 2, bottom: 8),
       child: Wrap(
         spacing: 6,
         runSpacing: 4,
-        children: [
-          chip('Simplify', () => _handleSend('Simplify')),
-          chip('Example', () => _handleSend('Example')),
-          chip('Synonyms', () => _handleSend('Synonyms')),
-          chip('Ask Online', _handleAskOnline),
-        ],
+        children: chips,
       ),
     );
   }
